@@ -1,4 +1,4 @@
-"""Exposure stage-3 service entry point.
+"""Exposure stage-4 service entry point.
 
 A dependency-free HTTP server (stdlib `http.server`) over the durable `Store` and
 `Service`. It binds `$PORT` (the harness starts the image with `-e PORT=<port>`),
@@ -9,8 +9,8 @@ concurrent requests stay correct and inside the 1 s budget.
 
 State lives in a SQLite file on the container's disk, which survives a restart of
 the container (spec §2), including one that gives the process no chance to shut
-down. The stage-3 per-day history lives in the same file, so `as_of` reads survive
-that restart too.
+down. The event log, the acceptances and the per-day history live in the same
+file, so `as_of` and `known` reads survive that restart too.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class Handler(BaseHTTPRequestHandler):
     """Routes each request; every response carries Content-Length for keep-alive."""
 
     protocol_version = "HTTP/1.1"
-    server_version = "exposure-stage3"
+    server_version = "exposure-stage4"
 
     def log_message(self, *args):  # keep the container log quiet
         pass
@@ -110,7 +110,7 @@ class Server(ThreadingHTTPServer):
 def main() -> int:
     port = int(os.environ.get("PORT") or 8080)
     server = Server(("0.0.0.0", port), Handler)
-    print(f"exposure stage-3 listening on :{port} (db={DB_PATH})", flush=True)
+    print(f"exposure stage-4 listening on :{port} (db={DB_PATH})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

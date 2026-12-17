@@ -1,4 +1,4 @@
-# The Exposure stage-3 service is pure Python (stdlib only): no dependencies to
+# The Exposure stage-4 service is pure Python (stdlib only): no dependencies to
 # vendor, so there is nothing to install at build time and no outbound network is
 # needed at build or run time. Copy the source and run it.
 FROM python:3.12-alpine

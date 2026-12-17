@@ -1,21 +1,26 @@
-"""Request handling for the Exposure stage-3 service.
+"""Request handling for the Exposure stage-4 service.
 
-Implements the stage-1 contract (stage-1.md) and the stage-2 changes
-(stage-2.md), plus the stage-3 changes (stage-3.md): a release may carry
-`requires` — up to 10 requirements naming other packages of the same ecosystem and
-a range of their versions; exposures carry `via`, the top-level packages that bring
-the exposed one in; a plan's upgrades of a deployment must leave every requirement
-on or of an upgraded package holding (rule 3), and rule 4 counts sets of upgrades
-of one deployment; `GET /exposures`, `GET /summary` and `GET /deployments/{id}`
-read the fleet as it stood at the end of an earlier day (`as_of`), reconstructed
-from the durable per-day history; and `POST /_test/import` also takes a stage-2
-export (whose releases require nothing, after which the past before the import
-cannot be read back).
+Implements the stage-1 contract (stage-1.md), the stage-2 changes
+(stage-2.md), the stage-3 changes (stage-3.md) and the stage-4 changes
+(stage-4.md): the feed amends and withdraws advisories and may flag an exploit
+with a `since` day; exposures live and die by moment — a deployment runs what
+its last scan up to that moment reported, an advisory covers with the ranges and
+severity of its last amendment up to that moment — so a late scan (a scan dated
+up to 14 days below the highest accepted day) rewrites the days it covers; a
+scan's fix-by follows the advisory's severity on the day read; `GET /exposures`
+and `GET /summary` read what was known with `as_of` and `known` (a day from
+`as_of` up to the highest accepted day: the fleet as the service knew it at the
+end of that day, before any later request); a team accepts the risk of an
+exposure until a day (`POST /acceptances`), and an accepted exposure is not
+overdue, weighs nothing and is left off the plan's list; `POST /_test/import`
+also takes a stage-3 export.
 
-Every request is checked in the spec's order — token, what the caller may do, the
-ids in the path, the body, idempotency keys, stale_time, then the state the request
-needs — and the first failure is the response. Mutations and their idempotency
-records commit atomically so an acknowledged response stays true across a restart.
+Every request is checked in the spec's order — token, what the caller may do,
+the ids in the path, the body, idempotency keys, stale_time, then the state the
+request needs — and the first failure is the response. Mutations, their event-log
+rows and their idempotency records commit atomically, so an acknowledged
+response stays true across a restart and a `known` read can cut the world at
+the first request accepted after a day.
 """
 from __future__ import annotations
 
@@ -27,6 +32,10 @@ import dashboard
 import domain
 import versions
 from store import Store
+
+# A scan's day may lag the highest accepted day by up to this many days
+# (stage 4, Late scans); every other request keeps §3's rule.
+SCAN_LATE = 14
 
 
 class Html:
@@ -215,7 +224,9 @@ class DependencyGraph:
     Loaded from the store once per request: per (ecosystem, package) the released
     versions with their `requires`, so `needs(ecosystem, package, version)` answers
     what the release of that version — the same version however it is written —
-    requires, as [(key, range)] with key "<ecosystem>/<package>"."""
+    requires, as [(key, range)] with key "<ecosystem>/<package>". A release's
+    `requires` never changes once published, so the current graph answers every
+    day's `via`."""
 
     def __init__(self, cur):
         self._by_package = {}
@@ -292,8 +303,14 @@ class Service:
             return self.yanks(headers, raw_body)
         if key == ("POST", ("freezes",)):
             return self.freezes(headers, raw_body)
+        if key == ("POST", ("acceptances",)):
+            return self.acceptances(headers, raw_body)
         if len(seg) == 3 and seg[0] == "advisories" and seg[2] == "exploited":
             return self.exploited(headers, raw_body, seg[1])
+        if len(seg) == 3 and seg[0] == "advisories" and seg[2] == "amendments":
+            return self.amendments(headers, raw_body, seg[1])
+        if len(seg) == 3 and seg[0] == "advisories" and seg[2] == "withdrawal":
+            return self.withdrawal(headers, raw_body, seg[1])
         if len(seg) == 2 and seg[0] == "advisories":
             return self.get_advisory(headers, seg[1])
         if len(seg) == 3 and seg[0] == "deployments" and seg[2] == "scans":
@@ -385,7 +402,8 @@ class Service:
 
         `process(cur, body)` returns (status, body_dict) for every outcome, including
         refusals, so a repeat replays the first response and never re-applies an effect.
-        """
+        An accepted process appends its event to the log itself, in the same
+        transaction, after its pure checks have passed."""
         caller = process.caller  # set by the wrapping handler
         key = self.idempotency_key(headers)
         body_hash = hash_body(body)
@@ -428,7 +446,7 @@ class Service:
             need_id(body["team_id"])
 
     def _process_tokens(self, cur, body):
-        day = need_day(body["day"])
+        day = body["day"]
         if day < Store.highest_day(cur):
             return 409, error_body("stale_time")
         new_token = body["token"]
@@ -444,6 +462,7 @@ class Service:
                 return 404, error_body("not_found")
             caller = f"team:{team_id}"
             view = {"team_id": team_id, "day": day}
+        Store.add_event(cur, day, "token", {})
         old = Store.row(cur, "SELECT token FROM tokens WHERE caller=?", (caller,))
         Store.rotate_token(cur, caller, old["token"] if old else None, new_token)
         return 200, {"token": view}
@@ -481,11 +500,12 @@ class Service:
         if self._release_same(cur, eco, package, version):
             return 409, error_body("already_released")
         requires = need_requires(eco, package, body.get("requires", []))
+        Store.add_event(cur, day, "release", {})
         Store.add_release(cur, eco, package, version, day, requires)
         return 201, {"release": {"ecosystem": eco, "package": package,
                                  "version": version, "day": day, "requires": requires}}
 
-    # ---- POST /advisories and /exploited (§7) ----------------------------------------------
+    # ---- POST /advisories, /exploited, /amendments, /withdrawal (§7, stage 4) ----------------
 
     def advisories(self, headers, raw_body):
         caller = self.authenticate(headers)
@@ -515,9 +535,12 @@ class Service:
         adv = {"advisory_id": advisory_id, "ecosystem": eco, "package": body["package"],
                "ranges": body["ranges"], "severity": body["severity"],
                "likelihood": body["likelihood"], "published_day": day,
-               "exploited_day": None}
+               "exploited_day": None, "amended_day": None, "withdrawn_day": None}
+        seq = Store.add_event(cur, day, "advisory",
+                              {"advisory_id": advisory_id, "ranges": body["ranges"],
+                               "severity": body["severity"]})
         Store.add_advisory(cur, adv)
-        self._open_for_advisory(cur, adv, day)
+        self._open_for_advisory(cur, adv, day, seq)
         return 201, {"advisory": self._advisory_view(adv)}
 
     def exploited(self, headers, raw_body, advisory_id):
@@ -528,8 +551,10 @@ class Service:
             if Store.get_advisory(cur, advisory_id) is None:
                 raise ApiError(404, "not_found")
         body = self.parse_object(raw_body)
-        check_object(body, {"day"}, ("day",))
+        check_object(body, {"day", "since"}, ("day",))
         need_day(body["day"])
+        if "since" in body:
+            need_int(body["since"], lo=0, hi=body["day"])
         return self.idempotent_post(headers, f"/advisories/{advisory_id}/exploited", body,
                                     _Bound(self._process_exploited, caller, advisory_id))
 
@@ -540,10 +565,93 @@ class Service:
         adv = Store.get_advisory(cur, advisory_id)
         if adv is None:
             return 404, error_body("not_found")
+        if adv["withdrawn_day"] is not None:
+            return 409, error_body("withdrawn")
+        since = body.get("since")
+        if since is not None and since < adv["published_day"]:
+            return 409, error_body("before_publication")
         if adv["exploited_day"] is not None:
             return 409, error_body("already_exploited")
-        Store.set_advisory_exploited(cur, advisory_id, day)
-        adv["exploited_day"] = day
+        exploited_day = since if since is not None else day
+        Store.add_event(cur, day, "exploit",
+                        {"advisory_id": advisory_id, "exploited_day": exploited_day})
+        Store.set_advisory_exploited(cur, advisory_id, exploited_day)
+        adv = Store.get_advisory(cur, advisory_id)
+        return 200, {"advisory": self._advisory_view(adv)}
+
+    def amendments(self, headers, raw_body, advisory_id):
+        caller = self.authenticate(headers)
+        self.require_role(caller, "feed")
+        with self.store.reading() as cur:
+            adv = Store.get_advisory(cur, advisory_id)
+            if adv is None:
+                raise ApiError(404, "not_found")
+            ecosystem = adv["ecosystem"]
+        body = self.parse_object(raw_body)
+        check_object(body, {"day", "ranges", "severity"}, ("day",))
+        if "ranges" not in body and "severity" not in body:
+            bad()
+        need_day(body["day"])
+        if "ranges" in body:
+            need_ranges(ecosystem, body["ranges"])
+        if "severity" in body:
+            need_int(body["severity"], lo=0, hi=100)
+        return self.idempotent_post(headers, f"/advisories/{advisory_id}/amendments", body,
+                                    _Bound(self._process_amendment, caller, advisory_id))
+
+    def _process_amendment(self, cur, body, advisory_id):
+        day = body["day"]
+        if day < Store.highest_day(cur):
+            return 409, error_body("stale_time")
+        adv = Store.get_advisory(cur, advisory_id)
+        if adv is None:
+            return 404, error_body("not_found")
+        if adv["withdrawn_day"] is not None:
+            return 409, error_body("withdrawn")
+        ranges = body.get("ranges")
+        severity = body.get("severity", adv["severity"])
+        payload = {"advisory_id": advisory_id}
+        if "ranges" in body:
+            payload["ranges"] = body["ranges"]
+        if "severity" in body:
+            payload["severity"] = body["severity"]
+        seq = Store.add_event(cur, day, "amend", payload)
+        Store.apply_amendment(cur, advisory_id, ranges, severity, day)
+        self._reapply_advisory(cur, adv["ecosystem"], adv["package"], advisory_id,
+                               ranges if ranges is not None else adv["ranges"], day, seq)
+        adv = Store.get_advisory(cur, advisory_id)
+        return 200, {"advisory": self._advisory_view(adv)}
+
+    def withdrawal(self, headers, raw_body, advisory_id):
+        caller = self.authenticate(headers)
+        self.require_role(caller, "feed")
+        with self.store.reading() as cur:
+            if Store.get_advisory(cur, advisory_id) is None:
+                raise ApiError(404, "not_found")
+        body = self.parse_object(raw_body)
+        check_object(body, {"day"}, ("day",))
+        need_day(body["day"])
+        return self.idempotent_post(headers, f"/advisories/{advisory_id}/withdrawal", body,
+                                    _Bound(self._process_withdrawal, caller, advisory_id))
+
+    def _process_withdrawal(self, cur, body, advisory_id):
+        day = body["day"]
+        if day < Store.highest_day(cur):
+            return 409, error_body("stale_time")
+        adv = Store.get_advisory(cur, advisory_id)
+        if adv is None:
+            return 404, error_body("not_found")
+        if adv["withdrawn_day"] is not None:
+            return 409, error_body("withdrawn")
+        seq = Store.add_event(cur, day, "withdraw", {"advisory_id": advisory_id})
+        Store.set_advisory_withdrawn(cur, advisory_id, day)
+        # A withdrawn advisory exposes nothing: every open exposure of it closes.
+        for e in Store.open_exposures_by_advisory(cur, advisory_id):
+            dep = e["deployment_id"]
+            Store.delete_exposure(cur, dep, advisory_id)
+            Store.add_exposure_row(cur, Store.current_rev(cur, dep), seq, day, dep,
+                                   advisory_id, "close", None)
+        adv = Store.get_advisory(cur, advisory_id)
         return 200, {"advisory": self._advisory_view(adv)}
 
     def get_advisory(self, headers, advisory_id):
@@ -560,7 +668,47 @@ class Service:
         return {"advisory_id": adv["advisory_id"], "ecosystem": adv["ecosystem"],
                 "package": adv["package"], "ranges": adv["ranges"],
                 "severity": adv["severity"], "likelihood": adv["likelihood"],
-                "published_day": adv["published_day"], "exploited_day": adv["exploited_day"]}
+                "published_day": adv["published_day"], "exploited_day": adv["exploited_day"],
+                "amended_day": adv["amended_day"], "withdrawn_day": adv["withdrawn_day"]}
+
+    # ---- POST /acceptances (stage 4, accepted risk) -----------------------------------------
+
+    def acceptances(self, headers, raw_body):
+        caller = self.authenticate(headers)
+        is_team = caller.startswith("team:")
+        if not is_team and caller != "ops":
+            raise ApiError(403, "forbidden")
+        body = self.parse_object(raw_body)
+        check_object(body, {"deployment_id", "advisory_id", "until", "day"},
+                     ("deployment_id", "advisory_id", "until", "day"))
+        need_id(body["deployment_id"])
+        need_id(body["advisory_id"])
+        need_day(body["day"])
+        need_day(body["until"])
+        if body["until"] < body["day"]:
+            bad()
+        return self.idempotent_post(headers, "/acceptances", body,
+                                    _Bound(self._process_acceptance, caller, caller))
+
+    def _process_acceptance(self, cur, body, caller):
+        day = body["day"]
+        if day < Store.highest_day(cur):
+            return 409, error_body("stale_time")
+        dep = Store.get_deployment(cur, body["deployment_id"])
+        if dep is None:
+            return 404, error_body("not_found")
+        if caller.startswith("team:") and dep["team_id"] != caller[len("team:"):]:
+            return 404, error_body("not_found")  # another team's is 404, not 403
+        # An advisory to which the deployment has no open exposure — an unknown one
+        # included — is not_exposed.
+        if Store.open_exposure(cur, body["deployment_id"], body["advisory_id"]) is None:
+            return 409, error_body("not_exposed")
+        seq = Store.add_event(cur, day, "accept", {})
+        Store.add_acceptance(cur, body["deployment_id"], body["advisory_id"], day,
+                             body["until"], seq)
+        return 201, {"acceptance": {"deployment_id": body["deployment_id"],
+                                    "advisory_id": body["advisory_id"], "from": day,
+                                    "until": body["until"]}}
 
     # ---- POST /yanks (stage-2) ----------------------------------------------------------------
 
@@ -591,6 +739,7 @@ class Service:
             return 409, error_body("unknown_release")
         if any(versions.same(eco, released, y) for y in Store.yanks_for(cur, eco, package)):
             return 409, error_body("already_yanked")
+        Store.add_event(cur, day, "yank", {})
         Store.add_yank(cur, eco, package, released, day)
         return 200, {"yank": {"ecosystem": eco, "package": package,
                               "version": released, "day": day}}
@@ -625,6 +774,7 @@ class Service:
             return 404, error_body("not_found")
         if caller.startswith("team:") and dep["team_id"] != caller[len("team:"):]:
             return 404, error_body("not_found")  # another team's is 404, not 403
+        Store.add_event(cur, day, "freeze", {})
         Store.add_freeze(cur, body["deployment_id"], body["from"], body["until"], day)
         return 201, {"freeze": {"deployment_id": body["deployment_id"], "from": body["from"],
                                 "until": body["until"], "day": day}}
@@ -658,7 +808,10 @@ class Service:
 
     def _process_scan(self, cur, body, deployment_id):
         day = body["day"]
-        if day < Store.highest_day(cur):
+        highest = Store.highest_day(cur)
+        # §3, as stage 4 amends it for scans: a scan's day may be up to SCAN_LATE
+        # lower than the highest accepted day (never below an import's floor).
+        if day < max(highest - SCAN_LATE, Store.scan_floor(cur)):
             return 409, error_body("stale_time")
         for entry in body["packages"]:
             eco = entry.get("ecosystem", versions.DEFAULT_ECOSYSTEM)
@@ -666,8 +819,23 @@ class Service:
                 return 409, error_body("unknown_release")
         running = [(e.get("ecosystem", versions.DEFAULT_ECOSYSTEM), e["package"], e["version"])
                    for e in body["packages"]]
-        Store.set_running(cur, deployment_id, running, day)
-        self._recompute_exposures(cur, deployment_id, day)
+        seq = Store.add_event(cur, day, "scan", {"deployment_id": deployment_id})
+        if day >= highest:
+            # A scan at the frontier: it is the deployment's latest, and nothing
+            # before it changes.
+            Store.set_running(cur, deployment_id, running, day, seq)
+            self._recompute_exposures(cur, deployment_id, day, seq)
+        else:
+            # A late scan: it changes what the deployment ran from its day on,
+            # until the next scan — the days it covers are rewritten.
+            old_last = Store.last_scan_day(cur, deployment_id)
+            cur.execute("INSERT INTO scan_hist(deployment_id,day,seq,packages) "
+                        "VALUES(?,?,?,?)",
+                        (deployment_id, day, seq,
+                         json.dumps([{"ecosystem": e, "package": p, "version": v}
+                                     for e, p, v in running], separators=(",", ":"))))
+            self._rebuild(cur, deployment_id, day, seq,
+                          old_last is None or day >= old_last)
         return 200, self._deployment_view(cur, deployment_id)
 
     def change(self, headers, raw_body, deployment_id):
@@ -692,6 +860,7 @@ class Service:
         day = body["day"]
         if day < Store.highest_day(cur):
             return 409, error_body("stale_time")
+        seq = Store.add_event(cur, day, "change", {"deployment_id": deployment_id})
         if "criticality" in body:
             cur.execute("UPDATE deployments SET criticality=? WHERE deployment_id=?",
                         (body["criticality"], deployment_id))
@@ -700,7 +869,7 @@ class Service:
                         (json.dumps(body["windows"]), deployment_id))
         dep = Store.get_deployment(cur, deployment_id)
         Store.add_setting_hist(cur, deployment_id, day, dep["criticality"],
-                               json.loads(dep["windows"]))
+                               json.loads(dep["windows"]), seq)
         return 200, self._deployment_view(cur, deployment_id)
 
     def get_deployment(self, headers, deployment_id, query):
@@ -758,9 +927,9 @@ class Service:
 
     # ---- exposures lifecycle ---------------------------------------------------------------
 
-    def _recompute_exposures(self, cur, deployment_id, day):
-        """Open/close this deployment's exposures to match what it runs (§1 rules 1-2, §9).
-        Every change joins the history (stage 3), so `as_of` can fold the exposures
+    def _recompute_exposures(self, cur, deployment_id, day, seq):
+        """Open/close this deployment's exposures to match what it runs (§1 rules 1-2,
+        §9). Every change joins the history, so `as_of` can fold the exposures
         that were open at the end of any day."""
         running = Store.running_packages(cur, deployment_id)
         current = {e["advisory_id"]: e for e in Store.open_exposures(cur, deployment_id)}
@@ -768,40 +937,273 @@ class Service:
         for eco, package, version in running:
             for adv in Store.advisories_for_package(cur, eco, package):
                 if versions.inside(eco, version, adv["ranges"]):
-                    holding[adv["advisory_id"]] = (eco, package, version, adv["severity"])
+                    holding[adv["advisory_id"]] = (eco, package, version)
+        rev = Store.current_rev(cur, deployment_id)
         for advisory_id in current:
             if advisory_id not in holding:
                 Store.delete_exposure(cur, deployment_id, advisory_id)
-                Store.add_exposure_hist(cur, day, "close", deployment_id, advisory_id)
-        for advisory_id, (eco, package, version, severity) in holding.items():
+                Store.add_exposure_row(cur, rev, seq, day, deployment_id, advisory_id,
+                                       "close", None)
+        for advisory_id, (eco, package, version) in holding.items():
             if advisory_id in current:
-                old = current[advisory_id]
                 cur.execute("UPDATE exposures SET ecosystem=?, package=?, version=? "
                             "WHERE deployment_id=? AND advisory_id=?",
                             (eco, package, version, deployment_id, advisory_id))
-                Store.add_exposure_hist(cur, day, "update", deployment_id, advisory_id,
-                                        eco, package, version,
-                                        old["opened_day"], old["fix_by"])
             else:
-                fix_by = domain.fix_by(day, severity)
                 Store.upsert_exposure(cur, deployment_id, advisory_id, eco, package, version,
-                                      day, fix_by)
-                Store.add_exposure_hist(cur, day, "open", deployment_id, advisory_id,
-                                        eco, package, version, day, fix_by)
+                                      day)
+                Store.add_exposure_row(cur, rev, seq, day, deployment_id, advisory_id,
+                                       "open", day)
 
-    def _open_for_advisory(self, cur, adv, day):
+    def _open_for_advisory(self, cur, adv, day, seq):
         """A publication opens exposures for deployments already running its package (§9)."""
         for row in Store.deployments_running(cur, adv["ecosystem"], adv["package"]):
             version = row["version"]
             if versions.inside(adv["ecosystem"], version, adv["ranges"]):
-                if Store.open_exposure(cur, row["deployment_id"], adv["advisory_id"]) is None:
-                    fix_by = domain.fix_by(day, adv["severity"])
-                    Store.upsert_exposure(cur, row["deployment_id"], adv["advisory_id"],
-                                          adv["ecosystem"], adv["package"], version, day,
-                                          fix_by)
-                    Store.add_exposure_hist(cur, day, "open", row["deployment_id"],
-                                            adv["advisory_id"], adv["ecosystem"],
-                                            adv["package"], version, day, fix_by)
+                dep = row["deployment_id"]
+                if Store.open_exposure(cur, dep, adv["advisory_id"]) is None:
+                    Store.upsert_exposure(cur, dep, adv["advisory_id"], adv["ecosystem"],
+                                          adv["package"], version, day)
+                    Store.add_exposure_row(cur, Store.current_rev(cur, dep), seq, day, dep,
+                                           adv["advisory_id"], "open", day)
+
+    def _reapply_advisory(self, cur, ecosystem, package, advisory_id, ranges, day, seq):
+        """An amendment changed what an advisory covers: re-evaluate every
+        deployment running its package — what it no longer covers closes, what it
+        now covers opens (at the amendment's day)."""
+        for row in Store.deployments_running(cur, ecosystem, package):
+            dep = row["deployment_id"]
+            version = row["version"]
+            current = Store.open_exposure(cur, dep, advisory_id)
+            covered = versions.inside(ecosystem, version, ranges)
+            rev = Store.current_rev(cur, dep)
+            if covered and current is None:
+                Store.upsert_exposure(cur, dep, advisory_id, ecosystem, package, version, day)
+                Store.add_exposure_row(cur, rev, seq, day, dep, advisory_id, "open", day)
+            elif not covered and current is not None:
+                Store.delete_exposure(cur, dep, advisory_id)
+                Store.add_exposure_row(cur, rev, seq, day, dep, advisory_id, "close", None)
+
+    def _rebuild(self, cur, deployment_id, day, seq, became_latest):
+        """A late scan rewrites the days it covers: the deployment's whole exposure
+        timeline is re-simulated from its first scan — every scan of it and every
+        publication, amendment and withdrawal of an advisory on a package it has
+        ever run, in moment order (day, then acceptance seq) — and stored as a new
+        revision of its history. Reads of the past pick the revision they are
+        allowed to see; reads of what was known pick the one known before the
+        cutoff."""
+        rev = Store.current_rev(cur, deployment_id) + 1
+        Store.add_exposure_rev(cur, deployment_id, rev, seq)
+        ran, scans = set(), []
+        for r in Store.rows(cur, "SELECT day, seq, packages FROM scan_hist "
+                                 "WHERE deployment_id=? ORDER BY day, seq, rowid",
+                            (deployment_id,)):
+            packages = [{"ecosystem": p.get("ecosystem", "plain"), "package": p["package"],
+                         "version": p["version"]} for p in json.loads(r["packages"])]
+            scans.append((r["day"], r["seq"], packages))
+            for p in packages:
+                ran.add(f"{p['ecosystem']}/{p['package']}")
+        by_package, adv_key = {}, {}
+        for r in Store.rows(cur, "SELECT advisory_id, ecosystem, package FROM advisories"):
+            key = f"{r['ecosystem']}/{r['package']}"
+            adv_key[r["advisory_id"]] = key
+            if key in ran:
+                by_package.setdefault(key, []).append(r["advisory_id"])
+        relevant = {a for key in ran for a in by_package.get(key, ())}
+        # moments: the deployment's scans and the advisory changes of the advisories
+        # on the packages it has ever run, in the order the world feels them
+        moments = [(d, s, packages, None, None, None) for d, s, packages in scans]
+        for r in Store.rows(cur, "SELECT rowid, day, kind, payload FROM events "
+                                 "WHERE kind IN ('advisory','amend','withdraw') "
+                                 "ORDER BY day, rowid"):
+            payload = json.loads(r["payload"])
+            if payload.get("advisory_id") in relevant:
+                moments.append((r["day"], r["rowid"], None, payload["advisory_id"],
+                                r["kind"], payload))
+        moments.sort(key=lambda m: (m[0], m[1]))
+        running = {}          # package key -> version, at the moment being replayed
+        coverage = {}         # advisory id -> (ranges, severity), or None
+        episodes = {}         # advisory id -> opened_day, while held
+        rows = []
+        started = False
+        for mday, mseq, packages, adv_id, kind, payload in moments:
+            if kind == "advisory":
+                coverage[adv_id] = (payload["ranges"], payload["severity"])
+            elif kind == "amend":
+                state = coverage.get(adv_id)
+                coverage[adv_id] = (payload.get("ranges", state[0] if state else None),
+                                    payload.get("severity", state[1] if state else None))
+            elif kind == "withdraw":
+                coverage[adv_id] = None
+            if packages is not None:
+                running = {f"{p['ecosystem']}/{p['package']}": p["version"] for p in packages}
+                started = True
+                check = {a for key in running for a in by_package.get(key, ())}
+                check |= set(episodes)
+            else:
+                if not started:
+                    continue   # nothing runs before the first scan
+                check = {adv_id}
+            for changed in sorted(check):
+                key = adv_key[changed]
+                v = running.get(key)
+                then = coverage.get(changed)  # absent: not published yet; None: withdrawn
+                held = changed in episodes
+                if v is None or then is None or not versions.inside(
+                        key.split("/")[0], v, then[0]):
+                    if held:
+                        del episodes[changed]
+                        rows.append((mday, mseq, changed, "close", None))
+                elif not held:
+                    episodes[changed] = mday
+                    rows.append((mday, mseq, changed, "open", mday))
+        for row_day, row_seq, adv_id, op, opened in rows:
+            Store.add_exposure_row(cur, rev, row_seq, row_day, deployment_id, adv_id, op,
+                                   opened)
+        if became_latest:
+            # The late scan is the deployment's latest: it now runs what the scan
+            # reported, and its open exposures are the timeline's end state.
+            cur.execute("DELETE FROM running WHERE deployment_id=?", (deployment_id,))
+            cur.executemany(
+                "INSERT INTO running(deployment_id,ecosystem,package,version) "
+                "VALUES(?,?,?,?)",
+                [(deployment_id, key.split("/")[0], key.split("/")[1], v)
+                 for key, v in running.items()])
+            cur.execute("INSERT INTO last_scan(deployment_id,day) VALUES(?,?) "
+                        "ON CONFLICT(deployment_id) DO UPDATE SET "
+                        "day=MAX(day, excluded.day)", (deployment_id, day))
+            cur.execute("DELETE FROM exposures WHERE deployment_id=?", (deployment_id,))
+            for adv_id, opened in episodes.items():
+                eco, pkg = adv_key[adv_id].split("/", 1)
+                Store.upsert_exposure(cur, deployment_id, adv_id, eco, pkg,
+                                      running.get(adv_key[adv_id]), opened)
+
+    # ---- reading what was known (stage 4) ------------------------------------------------------
+
+    @staticmethod
+    def _advisory_fold(cur, day, before=None):
+        """Per advisory, the (ranges, severity) it had at the end of `day` in the
+        world filtered by `before`: its last amendment up to that day (accepted
+        before `before`), or those it was published with."""
+        sql = ("SELECT rowid, day, kind, payload FROM events "
+               "WHERE kind IN ('advisory','amend') AND day<=?")
+        args = [day]
+        if before is not None:
+            sql += " AND rowid<?"
+            args.append(before)
+        sql += " ORDER BY day, rowid"
+        states = {}
+        for r in Store.rows(cur, sql, args):
+            payload = json.loads(r["payload"])
+            adv_id = payload["advisory_id"]
+            if r["kind"] == "advisory":
+                states[adv_id] = (payload["ranges"], payload["severity"])
+            else:
+                state = states.get(adv_id)
+                states[adv_id] = (payload.get("ranges", state[0] if state else None),
+                                  payload.get("severity", state[1] if state else None))
+        return states
+
+    @staticmethod
+    def _known_exploited(cur, before):
+        """Per advisory, the exploited_day its latest exploit flag in the world
+        accepted before `before` gives it (stage 4: a late flag can say `since`)."""
+        sql = "SELECT rowid, payload FROM events WHERE kind='exploit'"
+        args = ()
+        if before is not None:
+            sql += " AND rowid<?"
+            args = (before,)
+        sql += " ORDER BY rowid"
+        out = {}
+        for r in Store.rows(cur, sql, args):
+            payload = json.loads(r["payload"])
+            out[payload["advisory_id"]] = payload["exploited_day"]
+        return out
+
+    def _fleet(self, cur, day, as_of, cutoff, known_mode):
+        """Every open exposure at the end of `day`, projected to the fields the
+        spec names (plus what the summary needs), in §9 order. `as_of` None reads
+        the fleet now, from the maintained open-exposure table; otherwise the
+        history is folded. `cutoff` (a `known` read) restricts the fold to what
+        the service accepted before it."""
+        advs = {r["advisory_id"]: r for r in Store.rows(
+            cur, "SELECT advisory_id, ecosystem, package, severity, exploited_day "
+                 "FROM advisories")}
+        rows = (Store.open_exposures(cur) if as_of is None
+                else Store.exposures_fold(cur, as_of, cutoff))
+        if not rows:
+            return []
+        fold = self._advisory_fold(cur, day, cutoff) if as_of is not None else None
+        known_exploited = self._known_exploited(cur, cutoff) if known_mode else None
+        accepted_until = {}
+        for a in Store.all_acceptances(cur, cutoff):
+            if a["from_day"] <= day <= a["until_day"]:
+                pair = (a["deployment_id"], a["advisory_id"])
+                if a["until_day"] > accepted_until.get(pair, -1):
+                    accepted_until[pair] = a["until_day"]
+        graph = DependencyGraph(cur)
+        running_cache, tops_cache, crit_cache = {}, {}, {}
+
+        def running_of(dep_id):
+            if dep_id not in running_cache:
+                if as_of is None:
+                    running_cache[dep_id] = dict(
+                        (f"{eco}/{pkg}", ver)
+                        for eco, pkg, ver in Store.running_packages(cur, dep_id))
+                else:
+                    scanned = Store.running_at(cur, dep_id, as_of, cutoff)
+                    running_cache[dep_id] = dict(
+                        (f"{eco}/{pkg}", ver) for eco, pkg, ver in
+                        (scanned[1] if scanned else []))
+            return running_cache[dep_id]
+
+        def tops_of(dep_id):
+            if dep_id not in tops_cache:
+                tops_cache[dep_id] = tops(running_of(dep_id), graph.needs)
+            return tops_cache[dep_id]
+
+        def crit_of(dep_id):
+            if dep_id not in crit_cache:
+                setting = (None if as_of is None
+                           else Store.setting_at(cur, dep_id, as_of, cutoff))
+                if setting is not None:
+                    crit_cache[dep_id] = setting["criticality"]
+                else:
+                    dep = Store.get_deployment(cur, dep_id)
+                    crit_cache[dep_id] = dep["criticality"] if dep else 0
+            return crit_cache[dep_id]
+
+        out = []
+        for e in rows:
+            adv = advs.get(e["advisory_id"])
+            if adv is None:
+                continue
+            key = f"{adv['ecosystem']}/{adv['package']}"
+            running = running_of(e["deployment_id"])
+            if as_of is None:
+                severity = adv["severity"]
+                exploited_day = adv["exploited_day"]
+            else:
+                state = fold.get(e["advisory_id"])
+                severity = state[1] if state else adv["severity"]
+                exploited_day = (known_exploited.get(e["advisory_id"]) if known_mode
+                                 else adv["exploited_day"])
+            # Rule 5 as stage 4 restates it: the fix-by day is the opened day plus
+            # the days §9 gives for the advisory's severity on the day read.
+            fix_by = domain.fix_by(e["opened_day"], severity)
+            accepted = accepted_until.get((e["deployment_id"], e["advisory_id"]))
+            out.append({"deployment_id": e["deployment_id"],
+                        "advisory_id": e["advisory_id"],
+                        "ecosystem": adv["ecosystem"], "package": adv["package"],
+                        "version": running.get(key, e.get("version")),
+                        "opened_day": e["opened_day"], "fix_by": fix_by,
+                        "via": tops_of(e["deployment_id"]).get(key, []),
+                        "exploited": exploited_day is not None and exploited_day <= day,
+                        "overdue": day > fix_by and accepted is None,
+                        "accepted_until": accepted,
+                        "criticality": crit_of(e["deployment_id"]),
+                        "severity": severity, "exploited_day": exploited_day})
+        return out
 
     # ---- GET /exposures (§9) ------------------------------------------------------------------
 
@@ -819,33 +1221,22 @@ class Service:
 
         with self.store.reading() as cur:
             as_of = self._query_as_of(cur, query)   # checked after limit and after
+            known = self._query_known(cur, query, as_of)   # checked after as_of
+            cutoff = Store.cutoff_seq(cur, known) if known is not None else None
             if deployment_id is not None:
                 dep = Store.get_deployment(cur, deployment_id)
                 if dep is None:
                     raise ApiError(404, "not_found")
                 if team_id is not None and dep["team_id"] != team_id:
                     raise ApiError(404, "not_found")
-            if as_of is None:
-                if deployment_id is not None:
-                    rows = Store.open_exposures(cur, deployment_id)
-                elif team_id is not None:
-                    owners = {d["deployment_id"]: d["team_id"]
-                              for d in Store.all_deployments(cur)}
-                    rows = [e for e in Store.open_exposures(cur)
-                            if owners.get(e["deployment_id"]) == team_id]
-                else:
-                    rows = Store.open_exposures(cur)
-                day = Store.highest_day(cur)
-            else:
-                rows = Store.exposures_at(cur, as_of)
-                if team_id is not None:
-                    owners = {d["deployment_id"]: d["team_id"]
-                              for d in Store.all_deployments(cur)}
-                    rows = [e for e in rows if owners.get(e["deployment_id"]) == team_id]
-                if deployment_id is not None:
-                    rows = [e for e in rows if e["deployment_id"] == deployment_id]
-                day = as_of
-
+            day = Store.highest_day(cur) if as_of is None else as_of
+            rows = self._fleet(cur, day, as_of, cutoff, known is not None)
+            if team_id is not None:
+                owners = {d["deployment_id"]: d["team_id"]
+                          for d in Store.all_deployments(cur)}
+                rows = [e for e in rows if owners.get(e["deployment_id"]) == team_id]
+            if deployment_id is not None:
+                rows = [e for e in rows if e["deployment_id"] == deployment_id]
             if ecosystem is not None:
                 rows = [e for e in rows if e["ecosystem"] == ecosystem]
             if after is not None:
@@ -854,44 +1245,10 @@ class Service:
 
             has_more = len(rows) > limit
             page = rows[:limit]
-
-            exploited = {r["advisory_id"]: r["exploited_day"] for r in Store.rows(
-                cur, "SELECT advisory_id, exploited_day FROM advisories")}
-            graph = DependencyGraph(cur)
-            running_cache = {}
-
-            def via_of(e):
-                """The top-level packages that bring the exposure's package in (stage 3),
-                as they stood on `day`: from what the deployment ran then."""
-                dep_id = e["deployment_id"]
-                if dep_id not in running_cache:
-                    if as_of is None:
-                        running_cache[dep_id] = dict(
-                            (f"{eco}/{pkg}", ver)
-                            for eco, pkg, ver in Store.running_packages(cur, dep_id))
-                    else:
-                        scanned = Store.running_at(cur, dep_id, as_of)
-                        running_cache[dep_id] = dict(
-                            (f"{eco}/{pkg}", ver) for eco, pkg, ver in
-                            (scanned[1] if scanned else []))
-                return tops(running_cache[dep_id], graph.needs).get(
-                    f"{e['ecosystem']}/{e['package']}", [])
-
-            out = []
-            for e in page:
-                flagged = exploited.get(e["advisory_id"])
-                if as_of is None:
-                    was_exploited = flagged is not None          # §9: has an exploited_day
-                else:
-                    was_exploited = flagged is not None and flagged <= as_of
-                out.append({"deployment_id": e["deployment_id"],
-                            "advisory_id": e["advisory_id"],
-                            "ecosystem": e["ecosystem"],
-                            "package": e["package"], "version": e["version"],
-                            "opened_day": e["opened_day"], "fix_by": e["fix_by"],
-                            "via": via_of(e),
-                            "exploited": was_exploited,
-                            "overdue": day > e["fix_by"]})
+            out = [{name: e[name] for name in ("deployment_id", "advisory_id", "ecosystem",
+                                               "package", "version", "opened_day", "fix_by",
+                                               "via", "exploited", "overdue",
+                                               "accepted_until")} for e in page]
         return 200, {"exposures": out, "has_more": has_more}
 
     @staticmethod
@@ -942,7 +1299,25 @@ class Service:
             bad()
         return day
 
-    # ---- POST /plans (§10, §14 as amended by stage-2) -----------------------------------------
+    @staticmethod
+    def _query_known(cur, query, as_of):
+        """The `known` query parameter (stage 4): a day from `as_of` up to the
+        highest accepted day, and at least the floor an older import raised.
+        `known` without `as_of` is 422, and so is anything else."""
+        raw = query.get("known")
+        if raw is None:
+            return None
+        if as_of is None:
+            bad()
+        try:
+            day = int(raw)
+        except (TypeError, ValueError):
+            bad()
+        if day < as_of or day > Store.highest_day(cur) or day < Store.known_floor(cur):
+            bad()
+        return day
+
+    # ---- POST /plans (§10, §14 as amended by stages 2-4) ----------------------------------------
 
     def plans(self, headers, raw_body):
         caller = self.authenticate(headers)
@@ -961,18 +1336,20 @@ class Service:
         slots = body["slots"]
         if Store.plan_for_day(cur, day) is not None:
             return 409, error_body("already_planned")
+        Store.add_event(cur, day, "plan", {})
         upgrades = self._compute_plan(cur, day, slots)
         Store.add_plan(cur, day, slots, upgrades)
         return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
 
     def _compute_plan(self, cur, day, slots) -> list:
-        """The §14 starting policy as amended by stage 3.
+        """The §14 starting policy as amended by stages 2, 3 and 4.
 
-        Rank closable open exposures by weight (windows, no freeze, a released
-        non-yanked version newer than the one run that lies outside every range),
-        then walk the list: an upgrade is added only when rule 3 allows it to be
-        added to the plan — within `slots` slots, one per deployment and package,
-        and, once the deployment's upgrades are carried out together, every
+        Rank closable open exposures by weight (windows, no freeze, not accepted
+        on the plan's day, a released non-yanked version newer than the one run
+        that lies outside every range of the advisory's current ranges), then
+        walk the list: an upgrade is added only when rule 3 allows it to be added
+        to the plan — within `slots` slots, one per deployment and package, and,
+        once the deployment's upgrades are carried out together, every
         requirement of an upgraded package holding and every requirement on an
         upgraded package holding — at the oldest version that closes the exposure
         and that rule 3 allows; an exposure that no such version closes is passed
@@ -983,9 +1360,13 @@ class Service:
         there is none."""
         deps = {d["deployment_id"]: d for d in Store.all_deployments(cur)}
         frozen = Store.frozen_deployments_on(cur, day)
+        accepted = {(a["deployment_id"], a["advisory_id"])
+                    for a in Store.all_acceptances(cur)
+                    if a["from_day"] <= day <= a["until_day"]}
         advs = {}
         for r in Store.rows(cur, "SELECT advisory_id, ecosystem, package, ranges, severity, "
-                                 "exploited_day FROM advisories"):
+                                 "exploited_day FROM advisories "
+                                 "WHERE withdrawn_day IS NULL"):
             advs[r["advisory_id"]] = {"ecosystem": r["ecosystem"], "package": r["package"],
                                       "ranges": json.loads(r["ranges"]),
                                       "severity": r["severity"],
@@ -1079,6 +1460,8 @@ class Service:
 
         candidates = []
         for e in Store.open_exposures(cur):
+            if (e["deployment_id"], e["advisory_id"]) in accepted:
+                continue   # stage 4: an exposure accepted on the plan's day is left off
             dep = deps.get(e["deployment_id"])
             if dep is None or e["deployment_id"] in frozen:
                 continue
@@ -1105,8 +1488,9 @@ class Service:
             if not closers:
                 continue
             closers.sort(key=lambda item: item[0])
+            fix_by = domain.fix_by(e["opened_day"], adv["severity"])
             weight = domain.weight(dep["criticality"], adv["severity"], adv["exploited_day"],
-                                   day, e["fix_by"])
+                                   day, fix_by)
             candidates.append((weight, e["deployment_id"], e["advisory_id"], ecosystem,
                                adv["package"], closers))
         candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
@@ -1117,7 +1501,7 @@ class Service:
         def cost_of(upgrades_list):
             """The slots `upgrades_list` take (stage 2, "Plans")."""
             grouped = {(u["ecosystem"], u["package"], versions.order(u["ecosystem"],
-                                                                     u["version"]))
+                                                                      u["version"]))
                        for u in upgrades_list if u["ecosystem"] != "plain"}
             return len(grouped) + sum(u["ecosystem"] == "plain" for u in upgrades_list)
 
@@ -1256,58 +1640,21 @@ class Service:
         self.require_role(caller, "ops")
         with self.store.reading() as cur:
             as_of = self._query_as_of(cur, query)
-            if as_of is None:
-                highest = Store.highest_day(cur)
-                crit = {d["deployment_id"]: d["criticality"]
-                        for d in Store.all_deployments(cur)}
-                advs = {r["advisory_id"]: r for r in Store.rows(
-                    cur, "SELECT advisory_id, severity, exploited_day FROM advisories")}
-                open_exposures = Store.open_exposures(cur)
-                risk = overdue = exploited_open = 0
-                for e in open_exposures:
-                    adv = advs.get(e["advisory_id"])
-                    if adv is None:
-                        continue
-                    if adv["exploited_day"] is not None:
-                        exploited_open += 1
-                    if highest > e["fix_by"]:
-                        overdue += 1
-                    risk += domain.weight(crit.get(e["deployment_id"], 0), adv["severity"],
-                                          adv["exploited_day"], highest, e["fix_by"])
-                return 200, {"day": highest, "open_exposures": len(open_exposures),
-                             "overdue": overdue, "exploited_open": exploited_open,
-                             "risk": risk}
-            # stage 3, reading the past: the fleet as it stood at the end of `as_of`
-            return 200, self._summary_at(cur, as_of)
-
-    def _summary_at(self, cur, as_of: int) -> dict:
-        """The summary of day `as_of` (stage 3): its `day` is `as_of`, and its
-        counts and `risk` are worked out from the exposures open at the end of
-        that day, with the weights they had on that day (§11)."""
-        advs = {r["advisory_id"]: r for r in Store.rows(
-            cur, "SELECT advisory_id, severity, exploited_day FROM advisories")}
-        settings = {d["deployment_id"]: d["criticality"] for d in Store.all_deployments(cur)}
-        crit_cache = {}
-        exposures = Store.exposures_at(cur, as_of)
-        risk = overdue = exploited_open = 0
-        for e in exposures:
-            adv = advs.get(e["advisory_id"])
-            if adv is None:
-                continue
-            dep_id = e["deployment_id"]
-            if dep_id not in crit_cache:
-                setting = Store.setting_at(cur, dep_id, as_of)
-                crit_cache[dep_id] = (setting["criticality"] if setting
-                                      else settings.get(dep_id, 0))
-            exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of
-            if exploited:
-                exploited_open += 1
-            if as_of > e["fix_by"]:
-                overdue += 1
-            risk += domain.weight(crit_cache[dep_id], adv["severity"],
-                                  adv["exploited_day"], as_of, e["fix_by"])
-        return {"day": as_of, "open_exposures": len(exposures),
-                "overdue": overdue, "exploited_open": exploited_open, "risk": risk}
+            known = self._query_known(cur, query, as_of)
+            cutoff = Store.cutoff_seq(cur, known) if known is not None else None
+            day = Store.highest_day(cur) if as_of is None else as_of
+            fleet = self._fleet(cur, day, as_of, cutoff, known is not None)
+            risk = overdue = exploited_open = 0
+            for e in fleet:
+                if e["overdue"]:
+                    overdue += 1
+                if e["exploited"]:
+                    exploited_open += 1
+                if e["accepted_until"] is None:
+                    risk += domain.weight(e["criticality"], e["severity"],
+                                          e["exploited_day"], day, e["fix_by"])
+            return 200, {"day": day, "open_exposures": len(fleet), "overdue": overdue,
+                         "exploited_open": exploited_open, "risk": risk}
 
     # ---- reset / import validation ----------------------------------------------------------------
 
@@ -1349,21 +1696,26 @@ class Service:
             tokens.add(tok)
 
     def validate_import(self, doc):
-        """An import must be a document this service produced (or a stage-1 or
-        stage-2 export), well-formed and complete. A stage-1 export names every
-        package in `plain`; a stage-2 export's releases require nothing and it
-        carries no history, so the past before it cannot be read back."""
+        """An import must be a document this service produced (or a stage-1,
+        stage-2 or stage-3 export), well-formed and complete. A stage-1 export
+        names every package in `plain`; a stage-2 export's releases require
+        nothing; a stage-3 export's advisories were never amended or withdrawn
+        and there are no acceptances — none of them carries an event log, so the
+        floors rise to the highest day the document records."""
         state = doc.get("exposure_state")
-        if state not in (1, 2, 3):
+        if state not in (1, 2, 3, 4):
             bad()
         required = {"exposure_state", "highest_day", "teams", "deployments", "active_tokens",
                     "issued_tokens", "releases", "advisories", "running", "last_scan",
                     "exposures", "plans", "idempotency"}
         history_fields = ("scan_hist", "setting_hist", "exposure_hist")
-        if state == 3:
+        stage4_fields = ("events", "acceptances", "exposure_rev")
+        if state in (3, 4):
             required |= set(history_fields)
-        elif any(field in doc for field in history_fields):
-            bad()   # a stage-1/2 export carries no history; anything else is not one
+        if state == 4:
+            required |= set(stage4_fields)
+        elif any(field in doc for field in history_fields + stage4_fields):
+            bad()   # an older export carries none of these; anything else is not one
         if not required <= set(doc):
             bad()
         if not domain.is_int(doc["highest_day"]) or doc["highest_day"] < 0:
@@ -1386,7 +1738,7 @@ class Service:
             if not isinstance(d["windows"], list) or not d["windows"]:
                 bad()
         release_keys = {"ecosystem", "package", "version", "day"}
-        if state == 3:
+        if state in (3, 4):
             release_keys |= {"requires"}
         for r in doc["releases"]:
             check_object(r, release_keys, ("package", "version", "day"))
@@ -1398,9 +1750,12 @@ class Service:
             need_day(r["day"])
             if "requires" in r:
                 need_requires(eco, r["package"], r["requires"])
+        advisory_keys = {"advisory_id", "ecosystem", "package", "ranges", "severity",
+                         "likelihood", "published_day", "exploited_day"}
+        if state == 4:
+            advisory_keys |= {"amended_day", "withdrawn_day"}
         for a in doc["advisories"]:
-            check_object(a, {"advisory_id", "ecosystem", "package", "ranges", "severity",
-                             "likelihood", "published_day", "exploited_day"},
+            check_object(a, advisory_keys,
                          ("advisory_id", "package", "ranges", "severity", "likelihood",
                           "published_day", "exploited_day"))
             need_id(a["advisory_id"])
@@ -1414,11 +1769,18 @@ class Service:
             need_day(a["published_day"])
             if a["exploited_day"] is not None:
                 need_day(a["exploited_day"])
+            if state == 4:
+                for field in ("amended_day", "withdrawn_day"):
+                    if a[field] is not None:
+                        need_day(a[field])
+        exposure_keys = {"deployment_id", "advisory_id", "ecosystem", "package", "version",
+                         "opened_day"}
+        if state != 4:
+            exposure_keys.add("fix_by")
         for e in doc["exposures"]:
-            check_object(e, {"deployment_id", "advisory_id", "ecosystem", "package",
-                             "version", "opened_day", "fix_by"},
+            check_object(e, exposure_keys,
                          ("deployment_id", "advisory_id", "package", "version",
-                          "opened_day", "fix_by"))
+                          "opened_day"))
             need_id(e["deployment_id"])
             need_id(e["advisory_id"])
             eco = e.get("ecosystem", versions.DEFAULT_ECOSYSTEM)
@@ -1427,7 +1789,8 @@ class Service:
             need_package(e["package"])
             need_version(eco, e["version"])
             need_day(e["opened_day"])
-            need_int(e["fix_by"])
+            if state != 4:
+                need_int(e["fix_by"])
         for p in doc["plans"]:
             check_object(p, {"day", "slots", "upgrades"}, ("day", "slots", "upgrades"))
             need_day(p["day"])
@@ -1470,17 +1833,24 @@ class Service:
             need_day(f["from"])
             need_day(f["until"])
             need_day(f["day"])
-        if state == 3:
-            self._validate_history(doc)
+        if state in (3, 4):
+            self._validate_history(doc, state)
+        if state == 4:
+            self._validate_stage4(doc)
 
-    def _validate_history(self, doc):
-        """The per-day history of a stage-3 export (stage 3): every scan, setting
+    def _validate_history(self, doc, state):
+        """The per-day history of a stage-3 or stage-4 export: every scan, setting
         change and exposure change the document carries, well-formed."""
         for row in doc["scan_hist"]:
-            check_object(row, {"deployment_id", "day", "packages"},
-                         ("deployment_id", "day", "packages"))
+            keys = {"deployment_id", "day", "packages"}
+            required = ("deployment_id", "day", "packages")
+            if state == 4:
+                keys.add("seq")
+            check_object(row, keys, required)
             need_id(row["deployment_id"])
             need_day(row["day"])
+            if state == 4:
+                need_int(row["seq"], lo=0)
             if not isinstance(row["packages"], list):
                 bad()
             for p in row["packages"]:
@@ -1491,10 +1861,14 @@ class Service:
                 need_package(p["package"])
                 need_version(eco, p["version"])
         for row in doc["setting_hist"]:
-            check_object(row, {"deployment_id", "day", "criticality", "windows"},
-                         ("deployment_id", "day", "criticality", "windows"))
+            keys = {"deployment_id", "day", "criticality", "windows"}
+            if state == 4:
+                keys.add("seq")
+            check_object(row, keys, ("deployment_id", "day", "criticality", "windows"))
             need_id(row["deployment_id"])
             need_day(row["day"])
+            if state == 4:
+                need_int(row["seq"], lo=0)
             need_int(row["criticality"], lo=1, hi=5)
             if not isinstance(row["windows"], list) or not row["windows"]:
                 bad()
@@ -1504,26 +1878,86 @@ class Service:
                 if w in seen:
                     bad()
                 seen.add(w)
-        for row in doc["exposure_hist"]:
-            check_object(row, {"day", "deployment_id", "advisory_id", "op", "ecosystem",
-                               "package", "version", "opened_day", "fix_by"},
-                         ("day", "deployment_id", "advisory_id", "op"))
-            need_day(row["day"])
-            need_id(row["deployment_id"])
-            need_id(row["advisory_id"])
-            if row["op"] not in ("open", "update", "close"):
-                bad()
-            if row["op"] != "close":
+        if state == 4:
+            for row in doc["exposure_hist"]:
+                check_object(row, {"rev", "seq", "day", "deployment_id", "advisory_id",
+                                   "op", "opened_day"},
+                             ("rev", "seq", "day", "deployment_id", "advisory_id", "op"))
+                need_int(row["rev"], lo=0)
+                need_int(row["seq"], lo=0)
+                need_day(row["day"])
+                need_id(row["deployment_id"])
+                need_id(row["advisory_id"])
+                if row["op"] not in ("open", "close"):
+                    bad()
+                if row["op"] == "open":
+                    need_day(row["opened_day"])
+                elif row["opened_day"] is not None:
+                    bad()
+        else:
+            for row in doc["exposure_hist"]:
                 check_object(row, {"day", "deployment_id", "advisory_id", "op", "ecosystem",
                                    "package", "version", "opened_day", "fix_by"},
-                             ("ecosystem", "package", "version", "opened_day", "fix_by"))
-                eco = row.get("ecosystem", versions.DEFAULT_ECOSYSTEM)
-                if not versions.is_ecosystem(eco):
+                             ("day", "deployment_id", "advisory_id", "op"))
+                need_day(row["day"])
+                need_id(row["deployment_id"])
+                need_id(row["advisory_id"])
+                if row["op"] not in ("open", "update", "close"):
                     bad()
-                need_package(row["package"])
-                need_version(eco, row["version"])
-                need_day(row["opened_day"])
-                need_int(row["fix_by"])
+                if row["op"] != "close":
+                    check_object(row, {"day", "deployment_id", "advisory_id", "op", "ecosystem",
+                                       "package", "version", "opened_day", "fix_by"},
+                                 ("ecosystem", "package", "version", "opened_day", "fix_by"))
+                    eco = row.get("ecosystem", versions.DEFAULT_ECOSYSTEM)
+                    if not versions.is_ecosystem(eco):
+                        bad()
+                    need_package(row["package"])
+                    need_version(eco, row["version"])
+                    need_day(row["opened_day"])
+                    need_int(row["fix_by"])
+
+    def _validate_stage4(self, doc):
+        """The stage-4 parts of a stage-4 export: the event log, the acceptances
+        and the exposure revisions, well-formed."""
+        kinds = {"release", "advisory", "amend", "withdraw", "exploit", "scan", "change",
+                 "yank", "freeze", "token", "plan", "accept"}
+        seen = set()
+        for e in doc["events"]:
+            check_object(e, {"seq", "day", "kind", "payload"}, ("seq", "day", "kind", "payload"))
+            seq = e["seq"]
+            if not domain.is_int(seq) or seq < 1 or seq in seen:
+                bad()
+            seen.add(seq)
+            need_day(e["day"])
+            if e["kind"] not in kinds:
+                bad()
+            if not isinstance(e["payload"], dict):
+                bad()
+        for a in doc["acceptances"]:
+            check_object(a, {"deployment_id", "advisory_id", "from", "until", "day", "seq"},
+                         ("deployment_id", "advisory_id", "from", "until", "day", "seq"))
+            need_id(a["deployment_id"])
+            need_id(a["advisory_id"])
+            need_day(a["from"])
+            need_day(a["until"])
+            need_day(a["day"])
+            if a["until"] < a["from"]:
+                bad()
+            if not domain.is_int(a["seq"]) or a["seq"] < 1:
+                bad()
+        seen_rev = set()
+        for r in doc["exposure_rev"]:
+            check_object(r, {"deployment_id", "rev", "seq"},
+                         ("deployment_id", "rev", "seq"))
+            need_id(r["deployment_id"])
+            if not domain.is_int(r["rev"]) or r["rev"] < 1:
+                bad()
+            if not domain.is_int(r["seq"]) or r["seq"] < 1:
+                bad()
+            pair = (r["deployment_id"], r["rev"])
+            if pair in seen_rev:
+                bad()
+            seen_rev.add(pair)
 
 
 class _Bound:
