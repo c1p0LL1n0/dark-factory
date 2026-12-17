@@ -7,12 +7,14 @@ response is sent, and a container restart (even SIGKILL) recovers from the write
 ahead log. Idempotency records live beside the effects they record, in the same
 transaction, so a repeat is recognised before stale_time and after a restart.
 
-One lock serialises every request against one connection: the data volume is small
-and bounded (spec §2) and read-modify-write correctness matters more than
-throughput here. The connection runs in autocommit mode; writers wrap their work
-in an explicit `BEGIN IMMEDIATE ... COMMIT` so a mutation and its idempotency
-record commit atomically. WAL + synchronous=NORMAL keeps commits fast while still
-surviving a process kill, which is the restart the checks exercise.
+WAL mode lets many readers run at once, so reads take a thread-local connection
+and do not contend with each other (spec §2 allows 50 requests in flight, each
+inside 1 s). Only writers serialise: one lock guards one write connection, and a
+writer wraps its work in an explicit `BEGIN IMMEDIATE ... COMMIT` so a mutation
+and its idempotency record commit atomically. A read runs inside its own short
+`BEGIN ... COMMIT`, so the statements of one request agree on a single snapshot
+and a reader never blocks a writer. WAL + synchronous=NORMAL keeps commits fast
+while still surviving a process kill, which is the restart the checks exercise.
 """
 from __future__ import annotations
 
@@ -111,31 +113,58 @@ _TABLES = ("meta", "teams", "tokens", "issued", "deployments", "releases",
 
 
 class Store:
-    """One SQLite database, one lock, thread-safe request handling."""
+    """One SQLite database: concurrent reads (WAL), one serialised writer."""
 
     def __init__(self, path: str):
         self.path = path
-        self._lock = threading.RLock()
-        self._conn = sqlite3.connect(path, check_same_thread=False,
-                                     isolation_level=None, timeout=60.0)
-        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()   # guards the single write connection
+        self._local = threading.local()  # one read connection per serving thread
+        self._conn = self._connect()
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
-            self._conn.execute("PRAGMA busy_timeout=60000")
             self._conn.executescript(SCHEMA)
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, check_same_thread=False,
+                               isolation_level=None, timeout=60.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=60000")
+        return conn
+
+    @property
+    def _reader(self) -> sqlite3.Connection:
+        """This thread's read connection, created on first use (WAL: readers don't block)."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
+        return conn
 
     # ---- transaction plumbing ---------------------------------------------------------
 
     @contextmanager
     def reading(self):
-        """Serialised read: the lock keeps writers out, so the statements agree."""
-        with self._lock:
-            cur = self._conn.cursor()
+        """A concurrent read: this thread's connection, one consistent snapshot.
+
+        WAL lets any number of readers proceed at once and never blocks a writer,
+        so this takes no lock; the `BEGIN ... COMMIT` only makes the statements of
+        one request agree on a single point-in-time view.
+        """
+        conn = self._reader
+        cur = conn.cursor()
+        cur.execute("BEGIN")
+        try:
+            yield cur
+            conn.commit()
+        except BaseException:
             try:
-                yield cur
-            finally:
-                cur.close()
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            cur.close()
 
     @contextmanager
     def writing(self):

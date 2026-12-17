@@ -90,10 +90,20 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("POST")
 
 
+class Server(ThreadingHTTPServer):
+    """Threaded server with a listen backlog deep enough for the harness.
+
+    The spec allows 50 requests in flight; the stdlib default backlog of 5 drops
+    connections (SYN retries add seconds, or a reset) well below that.
+    """
+
+    request_queue_size = 256
+    daemon_threads = True
+
+
 def main() -> int:
     port = int(os.environ.get("PORT") or 8080)
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    server.daemon_threads = True
+    server = Server(("0.0.0.0", port), Handler)
     print(f"exposure stage-1 listening on :{port} (db={DB_PATH})", flush=True)
     try:
         server.serve_forever()
