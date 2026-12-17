@@ -1710,12 +1710,12 @@ class Service:
                     "exposures", "plans", "idempotency"}
         history_fields = ("scan_hist", "setting_hist", "exposure_hist")
         stage4_fields = ("events", "acceptances", "exposure_rev")
-        if state in (3, 4):
+        if state == 3:
             required |= set(history_fields)
-        if state == 4:
-            required |= set(stage4_fields)
+        elif state == 4:
+            required |= set(history_fields) | set(stage4_fields)
         elif any(field in doc for field in history_fields + stage4_fields):
-            bad()   # an older export carries none of these; anything else is not one
+            bad()   # a stage-1/2 export carries none of these; anything else is not one
         if not required <= set(doc):
             bad()
         if not domain.is_int(doc["highest_day"]) or doc["highest_day"] < 0:
