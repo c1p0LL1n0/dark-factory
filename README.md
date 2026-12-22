@@ -43,7 +43,10 @@ independent Reviewer seat before freeze:
 | 1 | `a4533b5` | 2026-12-17T09:15:06Z | 8/8 |
 | 2 | `512a449` | 2026-12-17T11:42:06Z | 8/8 + 12/12 |
 | 3 | `7972afa` | 2026-12-17T22:27:13Z | 8/8 + 12/12 + 6/6 |
-| 4 | `a12f751` (HEAD) | 2026-12-18T01:08:58Z | 8/8 + 12/12 + 6/6 + 6/6 |
+| 4 | `a12f751` (accepted source commit) | 2026-12-18T01:08:58Z | 8/8 + 12/12 + 6/6 + 6/6 |
+
+Documentation-only commits after `a12f751` (the submission package and the
+related-repository notes) do not modify `stage-1/` through `stage-4/`.
 
 Final clean-archive isolated run at `a12f7514d4c07cc1b8d06f87b021ef7b71f13294`:
 
@@ -79,8 +82,9 @@ command.
 ```
 README.md            this file
 FACTORY.md           factory design, seats, process, evidence and limitations
+RELATED_REPOS.md     verified status of the team's two earlier reference runs
 mandates/            standing instructions for the four seats (planner, coder, reviewer, watcher)
-room.json            unchanged Band full-session download for the room
+room.json            full-session Band room export (canonical web export schema)
 usage.json           harness-generated usage report
 stage-1/ .. stage-4/ accepted stage snapshots (Dockerfile, RUN.md, Python source)
 ```
@@ -93,3 +97,27 @@ sessions here: all four seats ran as OpenCode runtimes on an owner-provided
 NVIDIA NIM API endpoint ($0 subscription; no per-token billing was captured by
 the harness). The model each seat ran is declared in its `mandates/*.md` file
 and in the kickoff message in `room.json`.
+
+## Related runs
+
+Two earlier team repositories are kept as references; neither is the
+clean-room judged submission:
+
+- **[c1p0LL1n0/SFDF](https://github.com/c1p0LL1n0/SFDF)** — v1 run in room
+  `Dark Factory` (2026-12-14 → 17, 6 seats including a Builder and local
+  Hermes advisor). All four stages pass the harness, but its full transcript
+  has 44 human text messages including owner steering, checkpoints and
+  model rotations.
+- **[c1p0LL1n0/DarkFactory](https://github.com/c1p0LL1n0/DarkFactory)** — v2
+  run in room `Dark Factory v2` (2026-12-16 → 17, 4 seats). All four stages
+  pass the harness, but its full transcript has 50 human text messages
+  including owner steering and a mid-run model rotation.
+
+At the verified commits (`SFDF` `abaaf99`, `DarkFactory` `253de7b`) both
+repositories contain `README.md`, `FACTORY.md`, generic `mandates/` with
+`Harness:`/`Model:` lines, full-session `room.json`, harness-generated
+`usage.json` and complete `stage-1/` through `stage-4/` folders with
+`Dockerfile` and `RUN.md`. Both pass `harness check --track exposure`, and
+fresh-clone `--all --mode isolated` runs pass every stage
+(8/8 + 12/12 + 6/6 + 6/6). Details and caveats:
+[RELATED_REPOS.md](RELATED_REPOS.md).

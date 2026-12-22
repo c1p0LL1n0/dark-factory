@@ -15,8 +15,8 @@ different problem without reusing any task-specific content from this run.
 - **Run window:** `2026-12-17T08:31:45Z` → `2026-12-18T01:37:02Z` (~17h05m wall
   clock, including idle gaps between stages).
 - **Outcome:** all four stages implemented, independently verified, accepted
-  and frozen; final isolated run **8/8 + 12/12 + 6/6 + 6/6** at
-  `a12f7514d4c07cc1b8d06f87b021ef7b71f13294` (HEAD).
+  and frozen; final isolated run **8/8 + 12/12 + 6/6 + 6/6** at accepted source
+  commit `a12f7514d4c07cc1b8d06f87b021ef7b71f13294`.
 
 ## Seats and mandates
 
@@ -94,7 +94,10 @@ resolved from the specification and the team.
 | 1 | `a4533b5` | 2026-12-17T09:15:06Z | 8/8 |
 | 2 | `512a449` | 2026-12-17T11:42:06Z | 8/8 + 12/12 |
 | 3 | `7972afa` | 2026-12-17T22:27:13Z | 8/8 + 12/12 + 6/6 |
-| 4 | `a12f751` (HEAD) | 2026-12-18T01:08:58Z | 8/8 + 12/12 + 6/6 + 6/6 |
+| 4 | `a12f751` (source) | 2026-12-18T01:08:58Z | 8/8 + 12/12 + 6/6 + 6/6 |
+
+Documentation-only commits after `a12f751` (the submission package and
+related-repository notes) leave all four stage folders unchanged.
 
 - Final isolated run (`mode=isolated`) at
   `a12f7514d4c07cc1b8d06f87b021ef7b71f13294`:
@@ -158,3 +161,25 @@ resolved from the specification and the team.
 - The run's git history contains intermediate fix commits; the submitted HEAD
   is the final accepted revision, and frozen stage folders are byte-identical
   to their accepted revisions.
+
+## Related runs
+
+Two earlier team repositories are reference development runs, not this
+clean-room submission:
+
+- **[c1p0LL1n0/SFDF](https://github.com/c1p0LL1n0/SFDF)** — v1 in room
+  `Dark Factory` (`f3f8d981-2d6a-43ee-9444-0a74a7f1834f`), 6 seats including a
+  Builder and local Hermes advisor. All four stages pass a fresh-clone
+  isolated harness run, but the 7,518-message room export has 44 human text
+  messages including owner steering, checkpoints and model rotations.
+- **[c1p0LL1n0/DarkFactory](https://github.com/c1p0LL1n0/DarkFactory)** — v2 in
+  room `Dark Factory v2` (`c86d6b74-7f8b-40f3-a102-02263fa714d2`), 4 seats.
+  All four stages pass a fresh-clone isolated harness run, but the
+  6,418-message room export has 50 human text messages including owner steering
+  and a mid-run model rotation.
+
+Both verified repositories include `README.md`, `FACTORY.md`, mandates with
+real `Harness:`/`Model:` lines, full-session `room.json`, harness-generated
+`usage.json`, and complete `stage-1/` through `stage-4/` folders with
+`Dockerfile` and `RUN.md`; both pass `harness check --track exposure`. Details:
+[RELATED_REPOS.md](RELATED_REPOS.md).
